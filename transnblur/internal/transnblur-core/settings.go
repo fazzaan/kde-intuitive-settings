@@ -39,6 +39,16 @@ var Registry = map[string]SettingSpec{
 		KCMPath:      "Window Management → Desktop Effects → Blur",
 		Note:         "0 (smooth) to 14 (grainy)",
 	},
+	"blur.saturation": {
+		ID:           "blur.saturation",
+		File:         "kwinrc",
+		Group:        "Effect-blur",
+		Key:          "Saturation",
+		Default:      "100",
+		ReloadEffect: "blur",
+		KCMPath:      "Window Management → Desktop Effects → Blur",
+		Note:         "0 (desaturated) to 255 (max raw value in kwinrc)",
+	},
 	"translucency.menus": {
 		ID:           "translucency.menus",
 		File:         "kwinrc",

@@ -19,6 +19,7 @@ var (
 	styleChildLive = lipgloss.NewStyle().Foreground(lipgloss.Color("117"))
 	styleDim       = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 	styleInfo      = lipgloss.NewStyle().Foreground(lipgloss.Color("110"))
+	stylePrompt    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
 	styleErr       = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
 	styleBarFill   = lipgloss.NewStyle().Foreground(lipgloss.Color("86"))
 	styleBarChild  = lipgloss.NewStyle().Foreground(lipgloss.Color("117"))
@@ -26,174 +27,284 @@ var (
 	styleBadgeInd  = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 )
 
-type rowKind int
+type settingItem struct {
+	id    string
+	label string
+	min   int
+	max   int
+	step  int
+	unit  string
+	val   int
+}
 
-const (
-	rowGroupBlur rowKind = iota
-	rowChildBlurStrength
-	rowChildBlurNoise
-	rowGroupMenu
-	rowChildBreezeOpacity
-	rowChildTransMenus
-	rowChildTransDropdowns
-	rowChildTransPopups
-)
+type group struct {
+	label       string
+	effectName  string // KWin effect toggled by 'e'
+	kcmSummary  string // Shown on ℹ line when header is selected
+	enabled     bool
+	expanded    bool
+	independent bool
+	level       int // 0..100 linked master slider
+	children    []settingItem
+	applyLinked func(kw *trblcore.KWinClient, level int, children []settingItem) error
+	syncLevel   func(children []settingItem) int
+}
+
+type rowRef struct {
+	groupIdx int
+	childIdx int // -1 means group header
+}
 
 type model struct {
-	kw *trblcore.KWinClient
+	kw          *trblcore.KWinClient
+	groups      []group
+	snapshot    map[string]string
+	cursor      int
+	confirmExit bool
+	errMsg      string
+	status      string
+}
 
-	cursor int
-	errMsg string
-	status string
-
-	blurEnabled  bool
-	blurExpanded bool
-	blurUnlinked bool
-	blurLevel    int // 0..100
-	blurStrength int // 1..15
-	blurNoise    int // 0..14
-
-	translucencyEnabled bool
-	menuExpanded        bool
-	menuUnlinked        bool
-	menuLevel           int // 0..100
-	breezeOpacity       int // 0..100
-	transMenus          int // 0..100
-	transDropdowns      int // 0..100
-	transPopups         int // 0..100
+func readIntSetting(id string, fallback int) int {
+	if _, val, _, err := trblcore.GetSetting(id); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+			return n
+		}
+	}
+	return fallback
 }
 
 func initialModel(kw *trblcore.KWinClient) model {
-	m := model{
-		kw:             kw,
-		blurLevel:      64,
-		blurStrength:   10,
-		blurNoise:      0,
-		menuLevel:      45,
-		breezeOpacity:  45,
-		transMenus:     70,
-		transDropdowns: 80,
-		transPopups:    80,
+	groups := []group{
+		{
+			label:      "Blur Intensity",
+			effectName: "blur",
+			kcmSummary: "Linked group: Window Management → Desktop Effects → Blur (strength + inverse noise)",
+			children: []settingItem{
+				{id: "blur.strength", label: "blur.strength", min: 1, max: 15, step: 1, unit: "/15", val: readIntSetting("blur.strength", 10)},
+				{id: "blur.noise", label: "blur.noise", min: 0, max: 14, step: 1, unit: "/14", val: readIntSetting("blur.noise", 0)},
+				{id: "blur.saturation", label: "blur.saturation", min: 0, max: 200, step: 5, unit: "%", val: readIntSetting("blur.saturation", 100)},
+			},
+			applyLinked: func(kw *trblcore.KWinClient, level int, children []settingItem) error {
+				t, err := trblcore.SetLinkedBlur(kw, level)
+				if err != nil {
+					return err
+				}
+				children[0].val = t.Strength
+				children[1].val = t.Noise
+				return nil
+			},
+			syncLevel: func(children []settingItem) int {
+				return ((children[0].val - 1) * 100) / 14
+			},
+		},
+		{
+			label:      "Menu Opacity",
+			effectName: "translucency",
+			kcmSummary: "Linked group: Desktop Effects → Translucency  +  Colours & Themes → Application Style → Breeze",
+			children: []settingItem{
+				{id: "breeze.menu_opacity", label: "breeze.menu_opacity", min: 0, max: 100, step: 5, unit: "%", val: readIntSetting("breeze.menu_opacity", 45)},
+				{id: "translucency.menus", label: "translucency.menus", min: 0, max: 100, step: 5, unit: "%", val: readIntSetting("translucency.menus", 70)},
+				{id: "translucency.dropdowns", label: "translucency.dropdowns", min: 0, max: 100, step: 5, unit: "%", val: readIntSetting("translucency.dropdowns", 80)},
+				{id: "translucency.popups", label: "translucency.popups", min: 0, max: 100, step: 5, unit: "%", val: readIntSetting("translucency.popups", 80)},
+			},
+			applyLinked: func(kw *trblcore.KWinClient, level int, children []settingItem) error {
+				t, err := trblcore.SetLinkedMenuOpacity(kw, level)
+				if err != nil {
+					return err
+				}
+				children[0].val = t.BreezeOpacity
+				children[1].val = t.Menus
+				children[2].val = t.Dropdowns
+				children[3].val = t.Popups
+				return nil
+			},
+			syncLevel: func(children []settingItem) int {
+				return children[0].val
+			},
+		},
 	}
 
-	readInt := func(id string, fallback int) int {
-		if _, val, _, err := trblcore.GetSetting(id); err == nil {
-			if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
-				return n
-			}
+	// Capture snapshot for revert/dirty check and probe live effect states.
+	snap := make(map[string]string)
+	for i := range groups {
+		g := &groups[i]
+		g.level = g.syncLevel(g.children)
+		if loaded, err := kw.IsEffectLoaded(g.effectName); err == nil {
+			g.enabled = loaded
 		}
-		return fallback
+		for _, ch := range g.children {
+			snap[ch.id] = strconv.Itoa(ch.val)
+		}
 	}
 
-	m.blurStrength = readInt("blur.strength", m.blurStrength)
-	m.blurNoise = readInt("blur.noise", m.blurNoise)
-	m.blurLevel = ((m.blurStrength - 1) * 100) / 14
-
-	m.breezeOpacity = readInt("breeze.menu_opacity", m.breezeOpacity)
-	m.transMenus = readInt("translucency.menus", m.transMenus)
-	m.transDropdowns = readInt("translucency.dropdowns", m.transDropdowns)
-	m.transPopups = readInt("translucency.popups", m.transPopups)
-	m.menuLevel = m.breezeOpacity
-
-	// Probe live KWin effect states before returning the model.
-	if loaded, err := kw.IsEffectLoaded("blur"); err == nil {
-		m.blurEnabled = loaded
+	return model{
+		kw:       kw,
+		groups:   groups,
+		snapshot: snap,
 	}
-	if loaded, err := kw.IsEffectLoaded("translucency"); err == nil {
-		m.translucencyEnabled = loaded
-	}
-
-	return m
 }
 
-func (m model) visibleRows() []rowKind {
-	rows := []rowKind{rowGroupBlur}
-	if m.blurExpanded {
-		rows = append(rows, rowChildBlurStrength, rowChildBlurNoise)
-	}
-	rows = append(rows, rowGroupMenu)
-	if m.menuExpanded {
-		rows = append(rows, rowChildBreezeOpacity, rowChildTransMenus, rowChildTransDropdowns, rowChildTransPopups)
+func (m model) visibleRows() []rowRef {
+	var rows []rowRef
+	for gi, g := range m.groups {
+		rows = append(rows, rowRef{groupIdx: gi, childIdx: -1})
+		if g.expanded {
+			for ci := range g.children {
+				rows = append(rows, rowRef{groupIdx: gi, childIdx: ci})
+			}
+		}
 	}
 	return rows
+}
+
+func (m model) isDirty() bool {
+	for _, g := range m.groups {
+		for _, ch := range g.children {
+			if orig, ok := m.snapshot[ch.id]; ok && orig != strconv.Itoa(ch.val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *model) applyMap(values map[string]string, label string) {
+	for gi := range m.groups {
+		g := &m.groups[gi]
+		for ci := range g.children {
+			ch := &g.children[ci]
+			raw, ok := values[ch.id]
+			if !ok {
+				continue
+			}
+			if err := trblcore.SetSetting(m.kw, ch.id, raw); err != nil {
+				m.errMsg = err.Error()
+				return
+			}
+			if n, err := strconv.Atoi(raw); err == nil {
+				ch.val = n
+			}
+		}
+		g.level = g.syncLevel(g.children)
+	}
+	m.status = label
+}
+
+func (m *model) revertToSnapshot() {
+	m.applyMap(m.snapshot, "Reverted all changes to session start")
+}
+
+func (m *model) resetToDefaults() {
+	defaults := make(map[string]string)
+	for _, g := range m.groups {
+		for _, ch := range g.children {
+			if spec, ok := trblcore.Registry[ch.id]; ok {
+				defaults[ch.id] = spec.Default
+			}
+		}
+	}
+	m.applyMap(defaults, "Reset all settings to system defaults")
 }
 
 func (m model) Init() tea.Cmd { return nil }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-		case tea.KeyMsg:
-			rows := m.visibleRows()
-			if m.cursor >= len(rows) {
-				m.cursor = len(rows) - 1
-			}
-			current := rows[m.cursor]
-			m.errMsg = ""
-
-			switch msg.String() {
-				case "ctrl+c", "q":
-					return m, tea.Quit
-
-				case "up", "k":
-					if m.cursor > 0 {
-						m.cursor--
-					}
-
-				case "down", "j":
-					if m.cursor < len(rows)-1 {
-						m.cursor++
-					}
-
-				case "enter", " ":
-					switch current {
-						case rowGroupBlur:
-							m.blurExpanded = !m.blurExpanded
-						case rowGroupMenu:
-							m.menuExpanded = !m.menuExpanded
-					}
-
-						case "e":
-							switch current {
-								case rowGroupBlur, rowChildBlurStrength, rowChildBlurNoise:
-									next := !m.blurEnabled
-									if err := trblcore.SetEffectEnabled(m.kw, "blur", next, true); err != nil {
-										m.errMsg = err.Error()
-									} else {
-										m.blurEnabled = next
-										m.status = fmt.Sprintf("blur effect: %v", next)
-									}
-								case rowGroupMenu, rowChildBreezeOpacity, rowChildTransMenus, rowChildTransDropdowns, rowChildTransPopups:
-									next := !m.translucencyEnabled
-									if err := trblcore.SetEffectEnabled(m.kw, "translucency", next, true); err != nil {
-										m.errMsg = err.Error()
-									} else {
-										m.translucencyEnabled = next
-										m.status = fmt.Sprintf("translucency effect: %v", next)
-									}
-							}
-
-								case "u":
-									switch current {
-										case rowGroupBlur, rowChildBlurStrength, rowChildBlurNoise:
-											m.blurUnlinked = !m.blurUnlinked
-											if m.blurUnlinked {
-												m.blurExpanded = true // force expand so child sliders are visible
-											}
-										case rowGroupMenu, rowChildBreezeOpacity, rowChildTransMenus, rowChildTransDropdowns, rowChildTransPopups:
-											m.menuUnlinked = !m.menuUnlinked
-											if m.menuUnlinked {
-												m.menuExpanded = true
-											}
-									}
-
-										case "left", "h", "right", "l":
-											delta := 5
-											if msg.String() == "left" || msg.String() == "h" {
-												delta = -5
-											}
-											m.adjust(current, delta)
-			}
+	keyMsg, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
 	}
+	key := keyMsg.String()
+
+	if m.confirmExit {
+		switch key {
+		case "s", "enter":
+			return m, tea.Quit
+		case "r":
+			m.revertToSnapshot()
+			return m, tea.Quit
+		case "c", "esc":
+			m.confirmExit = false
+			m.status = "Exit cancelled"
+		}
+		return m, nil
+	}
+
+	rows := m.visibleRows()
+	if m.cursor >= len(rows) {
+		m.cursor = len(rows) - 1
+	}
+	cur := rows[m.cursor]
+	g := &m.groups[cur.groupIdx]
+	m.errMsg = ""
+
+	switch key {
+	case "ctrl+c", "q":
+		if m.isDirty() {
+			m.confirmExit = true
+			return m, nil
+		}
+		return m, tea.Quit
+
+	case "up", "k":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+
+	case "down", "j":
+		if m.cursor < len(rows)-1 {
+			m.cursor++
+		}
+
+	case "enter", " ":
+		if cur.childIdx == -1 {
+			g.expanded = !g.expanded
+		}
+
+	case "e":
+		next := !g.enabled
+		if err := trblcore.SetEffectEnabled(m.kw, g.effectName, next, true); err != nil {
+			m.errMsg = err.Error()
+		} else {
+			g.enabled = next
+			m.status = fmt.Sprintf("%s effect: %v", g.effectName, next)
+		}
+
+	case "u":
+		g.independent = !g.independent
+		if g.independent {
+			g.expanded = true
+		}
+
+	case "r":
+		m.revertToSnapshot()
+
+	case "d":
+		m.resetToDefaults()
+
+	case "left", "h", "right", "l":
+		dir := 1
+		if key == "left" || key == "h" {
+			dir = -1
+		}
+		if cur.childIdx == -1 {
+			g.level = clamp(g.level+(dir*5), 0, 100)
+			if err := g.applyLinked(m.kw, g.level, g.children); err != nil {
+				m.errMsg = err.Error()
+			} else {
+				m.status = fmt.Sprintf("Applied linked %s %d%%", g.label, g.level)
+			}
+		} else if g.independent {
+			ch := &g.children[cur.childIdx]
+			ch.val = clamp(ch.val+(dir*ch.step), ch.min, ch.max)
+			if err := trblcore.SetSetting(m.kw, ch.id, strconv.Itoa(ch.val)); err != nil {
+				m.errMsg = err.Error()
+			} else {
+				m.status = fmt.Sprintf("%s = %d%s", ch.id, ch.val, ch.unit)
+			}
+		}
+	}
+
 	return m, nil
 }
 
@@ -207,155 +318,10 @@ func clamp(v, min, max int) int {
 	return v
 }
 
-func (m *model) adjust(row rowKind, delta int) {
-	switch row {
-		case rowGroupBlur:
-			m.blurLevel = clamp(m.blurLevel+delta, 0, 100)
-			t, err := trblcore.SetLinkedBlur(m.kw, m.blurLevel)
-			if err != nil {
-				m.errMsg = err.Error()
-				return
-			}
-			m.blurStrength = t.Strength
-			m.blurNoise = t.Noise
-			m.status = fmt.Sprintf("Applied linked blur %d%%", m.blurLevel)
-
-		case rowChildBlurStrength:
-			if !m.blurUnlinked {
-				return
-			}
-			step := 1
-			if delta < 0 {
-				step = -1
-			}
-			m.blurStrength = clamp(m.blurStrength+step, 1, 15)
-			if err := trblcore.SetSetting(m.kw, "blur.strength", strconv.Itoa(m.blurStrength)); err != nil {
-				m.errMsg = err.Error()
-				return
-			}
-			m.status = fmt.Sprintf("blur.strength = %d", m.blurStrength)
-
-		case rowChildBlurNoise:
-			if !m.blurUnlinked {
-				return
-			}
-			step := 1
-			if delta < 0 {
-				step = -1
-			}
-			m.blurNoise = clamp(m.blurNoise+step, 0, 14)
-			if err := trblcore.SetSetting(m.kw, "blur.noise", strconv.Itoa(m.blurNoise)); err != nil {
-				m.errMsg = err.Error()
-				return
-			}
-			m.status = fmt.Sprintf("blur.noise = %d", m.blurNoise)
-
-		case rowGroupMenu:
-			m.menuLevel = clamp(m.menuLevel+delta, 0, 100)
-			t, err := trblcore.SetLinkedMenuOpacity(m.kw, m.menuLevel)
-			if err != nil {
-				m.errMsg = err.Error()
-				return
-			}
-			m.breezeOpacity = t.BreezeOpacity
-			m.transMenus = t.Menus
-			m.transDropdowns = t.Dropdowns
-			m.transPopups = t.Popups
-			m.status = fmt.Sprintf("Applied linked menu opacity %d%%", m.menuLevel)
-
-		case rowChildBreezeOpacity:
-			if !m.menuUnlinked {
-				return
-			}
-			m.breezeOpacity = clamp(m.breezeOpacity+delta, 0, 100)
-			if err := trblcore.SetSetting(m.kw, "breeze.menu_opacity", strconv.Itoa(m.breezeOpacity)); err != nil {
-				m.errMsg = err.Error()
-				return
-			}
-			m.status = fmt.Sprintf("breeze.menu_opacity = %d", m.breezeOpacity)
-
-		case rowChildTransMenus:
-			if !m.menuUnlinked {
-				return
-			}
-			m.transMenus = clamp(m.transMenus+delta, 0, 100)
-			if err := trblcore.SetSetting(m.kw, "translucency.menus", strconv.Itoa(m.transMenus)); err != nil {
-				m.errMsg = err.Error()
-				return
-			}
-			m.status = fmt.Sprintf("translucency.menus = %d", m.transMenus)
-
-		case rowChildTransDropdowns:
-			if !m.menuUnlinked {
-				return
-			}
-			m.transDropdowns = clamp(m.transDropdowns+delta, 0, 100)
-			if err := trblcore.SetSetting(m.kw, "translucency.dropdowns", strconv.Itoa(m.transDropdowns)); err != nil {
-				m.errMsg = err.Error()
-				return
-			}
-			m.status = fmt.Sprintf("translucency.dropdowns = %d", m.transDropdowns)
-
-		case rowChildTransPopups:
-			if !m.menuUnlinked {
-				return
-			}
-			m.transPopups = clamp(m.transPopups+delta, 0, 100)
-			if err := trblcore.SetSetting(m.kw, "translucency.popups", strconv.Itoa(m.transPopups)); err != nil {
-				m.errMsg = err.Error()
-				return
-			}
-			m.status = fmt.Sprintf("translucency.popups = %d", m.transPopups)
-	}
-}
-
 func renderBar(val, min, max, width int, style lipgloss.Style) string {
 	ratio := float64(val-min) / float64(max-min)
-	filled := int(ratio * float64(width))
-	filled = clamp(filled, 0, width)
-	bar := strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
-	return style.Render(bar)
-}
-
-func (m model) kcmInfo(row rowKind) string {
-	switch row {
-		case rowGroupBlur:
-			return "Linked group: Window Management → Desktop Effects → Blur (strength + inverse noise)"
-		case rowGroupMenu:
-			return "Linked group: Desktop Effects → Translucency  +  Colours & Themes → Application Style → Breeze"
-	}
-
-	id := ""
-	switch row {
-		case rowChildBlurStrength:
-			id = "blur.strength"
-		case rowChildBlurNoise:
-			id = "blur.noise"
-		case rowChildBreezeOpacity:
-			id = "breeze.menu_opacity"
-		case rowChildTransMenus:
-			id = "translucency.menus"
-		case rowChildTransDropdowns:
-			id = "translucency.dropdowns"
-		case rowChildTransPopups:
-			id = "translucency.popups"
-	}
-	if spec, ok := trblcore.Registry[id]; ok && spec.KCMPath != "" {
-		return spec.KCMPath
-	}
-	return ""
-}
-
-func renderChild(connector, label string, val, min, max int, unit string, active bool) string {
-	barStyle := styleBarDim
-	if active {
-		barStyle = styleBarChild
-	}
-	text := fmt.Sprintf("   %s %-22s %s %3d%s", connector, label, renderBar(val, min, max, 16, barStyle), val, unit)
-	if !active {
-		return styleDim.Render(text)
-	}
-	return styleChildLive.Render(text)
+	filled := clamp(int(ratio*float64(width)), 0, width)
+	return style.Render(strings.Repeat("█", filled) + strings.Repeat("░", width-filled))
 }
 
 func (m model) View() string {
@@ -364,89 +330,73 @@ func (m model) View() string {
 	b.WriteString("\n\n")
 
 	rows := m.visibleRows()
-	for i, r := range rows {
-		// Extra breathing room before the second top-level group.
-		if r == rowGroupMenu && i > 0 {
+	for i, ref := range rows {
+		g := m.groups[ref.groupIdx]
+		if ref.childIdx == -1 && i > 0 {
 			b.WriteString("\n")
 		}
 
-		sel := i == m.cursor
 		prefix := "  "
-		if sel {
+		if i == m.cursor {
 			prefix = styleSelected.Render("❯ ")
 		}
 
 		var line string
-		switch r {
-			case rowGroupBlur:
-				tri := "▸"
-				if m.blurExpanded {
-					tri = "▾"
-				}
-				chk := "[ ]"
-				if m.blurEnabled {
-					chk = "[x]"
-				}
-				badge := styleDim.Render("[linked]")
-				if m.blurUnlinked {
-					badge = styleBadgeInd.Render("[independent]")
-				}
-				barStyle := styleBarDim
-				if m.blurEnabled {
-					barStyle = styleBarFill
-				}
-				line = fmt.Sprintf("%s %s %s %s %3d%%  %s",
-						   tri, chk, styleGroup.Render(fmt.Sprintf("%-16s", "Blur Intensity")), renderBar(m.blurLevel, 0, 100, 16, barStyle), m.blurLevel, badge)
-
-			case rowChildBlurStrength:
-				line = renderChild("├─", "blur.strength", m.blurStrength, 1, 15, "/15", m.blurUnlinked)
-
-			case rowChildBlurNoise:
-				line = renderChild("└─", "blur.noise", m.blurNoise, 0, 14, "/14", m.blurUnlinked)
-
-			case rowGroupMenu:
-				tri := "▸"
-				if m.menuExpanded {
-					tri = "▾"
-				}
-				chk := "[ ]"
-				if m.translucencyEnabled {
-					chk = "[x]"
-				}
-				badge := styleDim.Render("[linked]")
-				if m.menuUnlinked {
-					badge = styleBadgeInd.Render("[independent]")
-				}
-				barStyle := styleBarDim
-				if m.translucencyEnabled {
-					barStyle = styleBarFill
-				}
-				line = fmt.Sprintf("%s %s %s %s %3d%%  %s",
-						   tri, chk, styleGroup.Render(fmt.Sprintf("%-16s", "Menu Opacity")), renderBar(m.menuLevel, 0, 100, 16, barStyle), m.menuLevel, badge)
-
-			case rowChildBreezeOpacity:
-				line = renderChild("├─", "breeze.menu_opacity", m.breezeOpacity, 0, 100, "%", m.menuUnlinked)
-
-			case rowChildTransMenus:
-				line = renderChild("├─", "translucency.menus", m.transMenus, 0, 100, "%", m.menuUnlinked)
-
-			case rowChildTransDropdowns:
-				line = renderChild("├─", "translucency.dropdowns", m.transDropdowns, 0, 100, "%", m.menuUnlinked)
-
-			case rowChildTransPopups:
-				line = renderChild("└─", "translucency.popups", m.transPopups, 0, 100, "%", m.menuUnlinked)
+		if ref.childIdx == -1 {
+			tri := "▸"
+			if g.expanded {
+				tri = "▾"
+			}
+			chk := "[ ]"
+			barStyle := styleBarDim
+			if g.enabled {
+				chk = "[x]"
+				barStyle = styleBarFill
+			}
+			badge := styleDim.Render("[linked]")
+			if g.independent {
+				badge = styleBadgeInd.Render("[independent]")
+			}
+			line = fmt.Sprintf("%s %s %s %s %3d%%  %s",
+				tri, chk, styleGroup.Render(fmt.Sprintf("%-16s", g.label)),
+				renderBar(g.level, 0, 100, 16, barStyle), g.level, badge)
+		} else {
+			ch := g.children[ref.childIdx]
+			conn := "├─"
+			if ref.childIdx == len(g.children)-1 {
+				conn = "└─"
+			}
+			barStyle := styleBarDim
+			if g.independent {
+				barStyle = styleBarChild
+			}
+			text := fmt.Sprintf("   %s %-22s %s %3d%s", conn, ch.label, renderBar(ch.val, ch.min, ch.max, 16, barStyle), ch.val, ch.unit)
+			if g.independent {
+				line = styleChildLive.Render(text)
+			} else {
+				line = styleDim.Render(text)
+			}
 		}
-
 		b.WriteString(prefix + line + "\n")
 	}
 
 	b.WriteString("\n")
-	if m.cursor < len(rows) {
-		if info := m.kcmInfo(rows[m.cursor]); info != "" {
-			b.WriteString(styleInfo.Render("ℹ " + info))
-			b.WriteString("\n")
-		}
+	if m.confirmExit {
+		b.WriteString(stylePrompt.Render("Unsaved changes — [s] Save & quit   [r] Revert & quit   [c] Cancel"))
+		b.WriteString("\n")
+		return b.String()
 	}
+
+	if m.cursor < len(rows) {
+		cur := rows[m.cursor]
+		if cur.childIdx == -1 {
+			b.WriteString(styleInfo.Render("ℹ " + m.groups[cur.groupIdx].kcmSummary))
+		} else if spec, ok := trblcore.Registry[m.groups[cur.groupIdx].children[cur.childIdx].id]; ok && spec.KCMPath != "" {
+			b.WriteString(styleInfo.Render("ℹ " + spec.KCMPath))
+		}
+		b.WriteString("\n")
+	}
+
 	if m.errMsg != "" {
 		b.WriteString(styleErr.Render("error: " + m.errMsg))
 		b.WriteString("\n")
@@ -454,7 +404,8 @@ func (m model) View() string {
 		b.WriteString(styleDim.Render(m.status))
 		b.WriteString("\n")
 	}
-	b.WriteString("\n" + styleDim.Render("↑/↓ move  ←/→ adjust  enter/space expand  e toggle effect  u independent  q quit"))
+
+	b.WriteString("\n" + styleDim.Render("↑/↓ move  ←/→ adjust  enter expand  e toggle effect  u independent  r revert  d defaults  q quit"))
 	b.WriteString("\n")
 	return b.String()
 }
