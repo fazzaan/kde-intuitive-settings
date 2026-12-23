@@ -27,38 +27,60 @@ var (
 	styleBadgeInd  = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 )
 
+type keyBindings struct {
+	expandLinked string
+	toggleEffect string
+	independent  string
+	revert       string
+	defaults     string
+	quit         string
+}
+
+var defaultKeys = keyBindings{
+	expandLinked: "enter",
+	toggleEffect: "e",
+	independent:  "i",
+	revert:       "r",
+	defaults:     "d",
+	quit:         "q",
+}
+
 type settingItem struct {
-	id    string
-	label string
-	min   int
-	max   int
-	step  int
-	unit  string
-	val   int
+	id      string
+	label   string
+	min     int
+	max     int
+	step    int // plain ←/→ step
+	bigStep int // shift+←/→ jump & ctrl+shift+←/→ snap division
+	neutral int // optional unaltered baseline tick (-1 for none)
+	unit    string
+	val     int
 }
 
 type group struct {
 	label       string
-	effectName  string // KWin effect toggled by 'e'
+	effectName  string // KWin effect toggled by 'e' (empty if standalone setting)
 	kcmSummary  string // Shown on ℹ line when header is selected
+	standalone  bool   // True for single unlinked settings (no expand/unlink, direct slider)
 	enabled     bool
 	expanded    bool
 	independent bool
 	level       int // 0..100 linked master slider
 	children    []settingItem
-	applyLinked func(kw *trblcore.KWinClient, level int, children []settingItem) error
+	applyLinked func(kwinClient *trblcore.KWinClient, level int, children []settingItem) error
 	syncLevel   func(children []settingItem) int
 }
 
 type rowRef struct {
 	groupIdx int
-	childIdx int // -1 means group header
+	childIdx int // -1 means group header (or standalone row)
 }
 
 type model struct {
-	kw          *trblcore.KWinClient
+	kwinClient  *trblcore.KWinClient // DBus client for communicating with KWin
 	groups      []group
-	snapshot    map[string]string
+	valSnapshot map[string]string
+	effSnapshot map[string]bool
 	cursor      int
 	confirmExit bool
 	errMsg      string
@@ -67,26 +89,26 @@ type model struct {
 
 func readIntSetting(id string, fallback int) int {
 	if _, val, _, err := trblcore.GetSetting(id); err == nil {
-		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
-			return n
+		if numInt, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+			return numInt
 		}
 	}
 	return fallback
 }
 
-func initialModel(kw *trblcore.KWinClient) model {
+func initialModel(kwinClient *trblcore.KWinClient) model {
 	groups := []group{
 		{
 			label:      "Blur Intensity",
 			effectName: "blur",
 			kcmSummary: "Linked group: Window Management → Desktop Effects → Blur (strength + inverse noise)",
+			// Blur Intensity children:
 			children: []settingItem{
-				{id: "blur.strength", label: "blur.strength", min: 1, max: 15, step: 1, unit: "/15", val: readIntSetting("blur.strength", 10)},
-				{id: "blur.noise", label: "blur.noise", min: 0, max: 14, step: 1, unit: "/14", val: readIntSetting("blur.noise", 0)},
-				{id: "blur.saturation", label: "blur.saturation", min: 0, max: 200, step: 5, unit: "%", val: readIntSetting("blur.saturation", 100)},
+				{id: "blur.strength", label: "blur.strength", min: 1, max: 15, step: 1, bigStep: 5, neutral: -1, unit: "/15", val: readIntSetting("blur.strength", 10)},
+				{id: "blur.noise", label: "blur.noise", min: 0, max: 14, step: 1, bigStep: 5, neutral: -1, unit: "/14", val: readIntSetting("blur.noise", 0)},
 			},
-			applyLinked: func(kw *trblcore.KWinClient, level int, children []settingItem) error {
-				t, err := trblcore.SetLinkedBlur(kw, level)
+			applyLinked: func(kwinClient *trblcore.KWinClient, level int, children []settingItem) error {
+				t, err := trblcore.SetLinkedBlur(kwinClient, level)
 				if err != nil {
 					return err
 				}
@@ -99,17 +121,27 @@ func initialModel(kw *trblcore.KWinClient) model {
 			},
 		},
 		{
+			label:      "Blur Saturation",
+			standalone: true,
+			kcmSummary: "Window Management → Desktop Effects → Blur (0–500% multiplier; 100% = neutral, 150% = KDE's default)",
+			// Blur Saturation children:
+			children: []settingItem{
+				{id: "blur.saturation", label: "blur.saturation", min: 0, max: 500, step: 5, bigStep: 25, neutral: 100, unit: "%", val: readIntSetting("blur.saturation", 150)},
+			},
+		},
+		{
 			label:      "Menu Opacity",
 			effectName: "translucency",
 			kcmSummary: "Linked group: Desktop Effects → Translucency  +  Colours & Themes → Application Style → Breeze",
+			// Menu Opacity children:
 			children: []settingItem{
-				{id: "breeze.menu_opacity", label: "breeze.menu_opacity", min: 0, max: 100, step: 5, unit: "%", val: readIntSetting("breeze.menu_opacity", 45)},
-				{id: "translucency.menus", label: "translucency.menus", min: 0, max: 100, step: 5, unit: "%", val: readIntSetting("translucency.menus", 70)},
-				{id: "translucency.dropdowns", label: "translucency.dropdowns", min: 0, max: 100, step: 5, unit: "%", val: readIntSetting("translucency.dropdowns", 80)},
-				{id: "translucency.popups", label: "translucency.popups", min: 0, max: 100, step: 5, unit: "%", val: readIntSetting("translucency.popups", 80)},
+				{id: "breeze.menu_opacity", label: "breeze.menu_opacity", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("breeze.menu_opacity", 45)},
+				{id: "translucency.menus", label: "translucency.menus", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.menus", 70)},
+				{id: "translucency.dropdowns", label: "translucency.dropdowns", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.dropdowns", 80)},
+				{id: "translucency.popups", label: "translucency.popups", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.popups", 80)},
 			},
-			applyLinked: func(kw *trblcore.KWinClient, level int, children []settingItem) error {
-				t, err := trblcore.SetLinkedMenuOpacity(kw, level)
+			applyLinked: func(kwinClient *trblcore.KWinClient, level int, children []settingItem) error {
+				t, err := trblcore.SetLinkedMenuOpacity(kwinClient, level)
 				if err != nil {
 					return err
 				}
@@ -125,43 +157,54 @@ func initialModel(kw *trblcore.KWinClient) model {
 		},
 	}
 
-	// Capture snapshot for revert/dirty check and probe live effect states.
-	snap := make(map[string]string)
+	valSnap := make(map[string]string)
+	effSnap := make(map[string]bool)
 	for i := range groups {
-		g := &groups[i]
-		g.level = g.syncLevel(g.children)
-		if loaded, err := kw.IsEffectLoaded(g.effectName); err == nil {
-			g.enabled = loaded
+		currentGroup := &groups[i]
+		if !currentGroup.standalone && currentGroup.syncLevel != nil {
+			currentGroup.level = currentGroup.syncLevel(currentGroup.children)
 		}
-		for _, ch := range g.children {
-			snap[ch.id] = strconv.Itoa(ch.val)
+		if currentGroup.effectName != "" {
+			if loaded, err := kwinClient.IsEffectLoaded(currentGroup.effectName); err == nil {
+				currentGroup.enabled = loaded
+				effSnap[currentGroup.effectName] = loaded
+			}
+		}
+		for _, childSetting := range currentGroup.children {
+			valSnap[childSetting.id] = strconv.Itoa(childSetting.val)
 		}
 	}
 
 	return model{
-		kw:       kw,
-		groups:   groups,
-		snapshot: snap,
+		kwinClient:  kwinClient,
+		groups:      groups,
+		valSnapshot: valSnap,
+		effSnapshot: effSnap,
 	}
 }
 
-func (m model) visibleRows() []rowRef {
+func (teaState model) visibleRows() []rowRef {
 	var rows []rowRef
-	for gi, g := range m.groups {
-		rows = append(rows, rowRef{groupIdx: gi, childIdx: -1})
-		if g.expanded {
-			for ci := range g.children {
-				rows = append(rows, rowRef{groupIdx: gi, childIdx: ci})
+	for groupIndex, settingsGroup := range teaState.groups {
+		rows = append(rows, rowRef{groupIdx: groupIndex, childIdx: -1})
+		if !settingsGroup.standalone && settingsGroup.expanded {
+			for childIndex := range settingsGroup.children {
+				rows = append(rows, rowRef{groupIdx: groupIndex, childIdx: childIndex})
 			}
 		}
 	}
 	return rows
 }
 
-func (m model) isDirty() bool {
-	for _, g := range m.groups {
-		for _, ch := range g.children {
-			if orig, ok := m.snapshot[ch.id]; ok && orig != strconv.Itoa(ch.val) {
+func (teaState model) isDirty() bool {
+	for _, settingsGroup := range teaState.groups {
+		if settingsGroup.effectName != "" {
+			if orig, ok := teaState.effSnapshot[settingsGroup.effectName]; ok && orig != settingsGroup.enabled {
+				return true
+			}
+		}
+		for _, childSetting := range settingsGroup.children {
+			if orig, ok := teaState.valSnapshot[childSetting.id]; ok && orig != strconv.Itoa(childSetting.val) {
 				return true
 			}
 		}
@@ -169,256 +212,382 @@ func (m model) isDirty() bool {
 	return false
 }
 
-func (m *model) applyMap(values map[string]string, label string) {
-	for gi := range m.groups {
-		g := &m.groups[gi]
-		for ci := range g.children {
-			ch := &g.children[ci]
-			raw, ok := values[ch.id]
+func (teaState *model) applyMap(values map[string]string, label string) {
+	var errs []string
+	for groupIndex := range teaState.groups {
+		settingsGroup := &teaState.groups[groupIndex]
+		for childIndex := range settingsGroup.children {
+			childSetting := &settingsGroup.children[childIndex]
+			raw, ok := values[childSetting.id]
 			if !ok {
 				continue
 			}
-			if err := trblcore.SetSetting(m.kw, ch.id, raw); err != nil {
-				m.errMsg = err.Error()
-				return
+			if err := trblcore.SetSetting(teaState.kwinClient, childSetting.id, raw); err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", childSetting.id, err))
+				continue
 			}
-			if n, err := strconv.Atoi(raw); err == nil {
-				ch.val = n
+			if numInt, err := strconv.Atoi(raw); err == nil {
+				childSetting.val = numInt
 			}
 		}
-		g.level = g.syncLevel(g.children)
+		if !settingsGroup.standalone && settingsGroup.syncLevel != nil {
+			settingsGroup.level = settingsGroup.syncLevel(settingsGroup.children)
+		}
 	}
-	m.status = label
+	if len(errs) > 0 {
+		teaState.errMsg = strings.Join(errs, "; ")
+		return
+	}
+	teaState.status = label
 }
 
-func (m *model) revertToSnapshot() {
-	m.applyMap(m.snapshot, "Reverted all changes to session start")
+func (teaState *model) revertToSnapshot() {
+	var errs []string
+	for groupIndex := range teaState.groups {
+		settingsGroup := &teaState.groups[groupIndex]
+		if settingsGroup.effectName != "" {
+			if orig, ok := teaState.effSnapshot[settingsGroup.effectName]; ok && orig != settingsGroup.enabled {
+				if err := trblcore.SetEffectEnabled(teaState.kwinClient, settingsGroup.effectName, orig, true); err != nil {
+					errs = append(errs, fmt.Sprintf("%s: %v", settingsGroup.effectName, err))
+				} else {
+					settingsGroup.enabled = orig
+				}
+			}
+		}
+	}
+	teaState.applyMap(teaState.valSnapshot, "Reverted all changes to session start")
+	if len(errs) > 0 {
+		if teaState.errMsg != "" {
+			teaState.errMsg += "; "
+		}
+		teaState.errMsg += strings.Join(errs, "; ")
+	}
 }
 
-func (m *model) resetToDefaults() {
+func (teaState *model) resetToDefaults() {
 	defaults := make(map[string]string)
-	for _, g := range m.groups {
-		for _, ch := range g.children {
-			if spec, ok := trblcore.Registry[ch.id]; ok {
-				defaults[ch.id] = spec.Default
+	for _, settingsGroup := range teaState.groups {
+		for _, childSetting := range settingsGroup.children {
+			if spec, ok := trblcore.Registry[childSetting.id]; ok {
+				defaults[childSetting.id] = spec.Default
 			}
 		}
 	}
-	m.applyMap(defaults, "Reset all settings to system defaults")
+	teaState.applyMap(defaults, "Reset all settings to system defaults")
 }
 
-func (m model) Init() tea.Cmd { return nil }
+func (teaState model) Init() tea.Cmd { return nil }
 
-func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (teaState model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	keyMsg, ok := msg.(tea.KeyMsg)
 	if !ok {
-		return m, nil
+		return teaState, nil
 	}
 	key := keyMsg.String()
 
-	if m.confirmExit {
+	if teaState.confirmExit {
 		switch key {
 		case "s", "enter":
-			return m, tea.Quit
+			return teaState, tea.Quit
 		case "r":
-			m.revertToSnapshot()
-			return m, tea.Quit
+			teaState.revertToSnapshot()
+			return teaState, tea.Quit
 		case "c", "esc":
-			m.confirmExit = false
-			m.status = "Exit cancelled"
+			teaState.confirmExit = false
+			teaState.status = "Exit cancelled"
 		}
-		return m, nil
+		return teaState, nil
 	}
 
-	rows := m.visibleRows()
-	if m.cursor >= len(rows) {
-		m.cursor = len(rows) - 1
+	rows := teaState.visibleRows()
+	if teaState.cursor >= len(rows) {
+		teaState.cursor = len(rows) - 1
 	}
-	cur := rows[m.cursor]
-	g := &m.groups[cur.groupIdx]
-	m.errMsg = ""
+	currentRow := rows[teaState.cursor]
+	currentGroup := &teaState.groups[currentRow.groupIdx]
+	teaState.errMsg = ""
 
 	switch key {
-	case "ctrl+c", "q":
-		if m.isDirty() {
-			m.confirmExit = true
-			return m, nil
+	case "ctrl+c", defaultKeys.quit:
+		if teaState.isDirty() {
+			teaState.confirmExit = true
+			return teaState, nil
 		}
-		return m, tea.Quit
+		return teaState, tea.Quit
 
 	case "up", "k":
-		if m.cursor > 0 {
-			m.cursor--
+		if teaState.cursor > 0 {
+			teaState.cursor--
 		}
 
 	case "down", "j":
-		if m.cursor < len(rows)-1 {
-			m.cursor++
+		if teaState.cursor < len(rows)-1 {
+			teaState.cursor++
 		}
 
-	case "enter", " ":
-		if cur.childIdx == -1 {
-			g.expanded = !g.expanded
+	case defaultKeys.expandLinked, " ":
+		if !currentGroup.standalone && currentRow.childIdx == -1 {
+			currentGroup.expanded = !currentGroup.expanded
 		}
 
-	case "e":
-		next := !g.enabled
-		if err := trblcore.SetEffectEnabled(m.kw, g.effectName, next, true); err != nil {
-			m.errMsg = err.Error()
-		} else {
-			g.enabled = next
-			m.status = fmt.Sprintf("%s effect: %v", g.effectName, next)
-		}
-
-	case "u":
-		g.independent = !g.independent
-		if g.independent {
-			g.expanded = true
-		}
-
-	case "r":
-		m.revertToSnapshot()
-
-	case "d":
-		m.resetToDefaults()
-
-	case "left", "h", "right", "l":
-		dir := 1
-		if key == "left" || key == "h" {
-			dir = -1
-		}
-		if cur.childIdx == -1 {
-			g.level = clamp(g.level+(dir*5), 0, 100)
-			if err := g.applyLinked(m.kw, g.level, g.children); err != nil {
-				m.errMsg = err.Error()
+	case defaultKeys.toggleEffect:
+		if currentGroup.effectName != "" {
+			next := !currentGroup.enabled
+			if err := trblcore.SetEffectEnabled(teaState.kwinClient, currentGroup.effectName, next, true); err != nil {
+				teaState.errMsg = err.Error()
 			} else {
-				m.status = fmt.Sprintf("Applied linked %s %d%%", g.label, g.level)
+				currentGroup.enabled = next
+				teaState.status = fmt.Sprintf("%s effect: %v", currentGroup.effectName, next)
 			}
-		} else if g.independent {
-			ch := &g.children[cur.childIdx]
-			ch.val = clamp(ch.val+(dir*ch.step), ch.min, ch.max)
-			if err := trblcore.SetSetting(m.kw, ch.id, strconv.Itoa(ch.val)); err != nil {
-				m.errMsg = err.Error()
+		}
+
+	case defaultKeys.independent: // defaultKeys.independent is "i"
+		if !currentGroup.standalone {
+			currentGroup.independent = !currentGroup.independent
+			if currentGroup.independent {
+				currentGroup.expanded = true
+			}
+		}
+
+	case defaultKeys.revert:
+		teaState.revertToSnapshot()
+
+	case defaultKeys.defaults:
+		teaState.resetToDefaults()
+
+	case "left", "h", "right", "l", "ctrl+left", "ctrl+right", "shift+left", "shift+right", "ctrl+shift+left", "ctrl+shift+right":
+		adjDirection := 1
+		if strings.Contains(key, "left") || key == "h" {
+			adjDirection = -1
+		}
+		mode := stepNormal
+		switch {
+		case strings.HasPrefix(key, "ctrl+shift+"):
+			mode = stepSnap
+		case strings.HasPrefix(key, "ctrl+"):
+			mode = stepFine
+		case strings.HasPrefix(key, "shift+"):
+			mode = stepLarge
+		}
+
+		if currentGroup.standalone {
+			child := &currentGroup.children[0]
+			child.val = applyStep(child.val, child.step, child.bigStep, adjDirection, child.min, child.max, mode)
+			if err := trblcore.SetSetting(teaState.kwinClient, child.id, strconv.Itoa(child.val)); err != nil {
+				teaState.errMsg = err.Error()
 			} else {
-				m.status = fmt.Sprintf("%s = %d%s", ch.id, ch.val, ch.unit)
+				teaState.status = fmt.Sprintf("%s = %d%s", child.id, child.val, child.unit)
+			}
+		} else if currentRow.childIdx == -1 {
+			if currentGroup.independent {
+				teaState.status = fmt.Sprintf("Parent slider is deactivated while independent (press %s to re-link)", defaultKeys.independent)
+				return teaState, nil
+			}
+			currentGroup.level = applyStep(currentGroup.level, 5, 10, adjDirection, 0, 100, mode)
+			if err := currentGroup.applyLinked(teaState.kwinClient, currentGroup.level, currentGroup.children); err != nil {
+				teaState.errMsg = err.Error()
+			} else {
+				teaState.status = fmt.Sprintf("Applied linked %s %d%%", currentGroup.label, currentGroup.level)
+			}
+		} else if currentGroup.independent {
+			child := &currentGroup.children[currentRow.childIdx]
+			child.val = applyStep(child.val, child.step, child.bigStep, adjDirection, child.min, child.max, mode)
+			if err := trblcore.SetSetting(teaState.kwinClient, child.id, strconv.Itoa(child.val)); err != nil {
+				teaState.errMsg = err.Error()
+			} else {
+				teaState.status = fmt.Sprintf("%s = %d%s", child.id, child.val, child.unit)
 			}
 		}
 	}
 
-	return m, nil
+	return teaState, nil
 }
 
-func clamp(v, min, max int) int {
-	if v < min {
+func clamp(val, min, max int) int {
+	if val < min {
 		return min
 	}
-	if v > max {
+	if val > max {
 		return max
 	}
-	return v
+	return val
 }
 
-func renderBar(val, min, max, width int, style lipgloss.Style) string {
-	ratio := float64(val-min) / float64(max-min)
+type stepMode int
+
+const (
+	stepFine stepMode = iota
+	stepNormal
+	stepLarge
+	stepSnap
+)
+
+func applyStep(value, step, bigStep, adjDirection, minVal, maxVal int, mode stepMode) int {
+	switch mode {
+	case stepFine:
+		return clamp(value+adjDirection, minVal, maxVal)
+	case stepLarge:
+		return clamp(value+(adjDirection*bigStep), minVal, maxVal)
+	case stepSnap:
+		if bigStep <= 0 {
+			return clamp(value+(adjDirection*step), minVal, maxVal)
+		}
+		remainder := value % bigStep
+		if adjDirection > 0 {
+			if remainder == 0 {
+				return clamp(value+bigStep, minVal, maxVal)
+			}
+			return clamp(value+(bigStep-remainder), minVal, maxVal)
+		}
+		if remainder == 0 {
+			return clamp(value-bigStep, minVal, maxVal)
+		}
+		return clamp(value-remainder, minVal, maxVal)
+	default:
+		return clamp(value+(adjDirection*step), minVal, maxVal)
+	}
+}
+
+func renderBar(value, minVal, maxVal, width, neutral int, style lipgloss.Style) string {
+	if maxVal <= minVal || width <= 0 {
+		return style.Render(strings.Repeat("░", maxInt(0, width)))
+	}
+	ratio := float64(value-minVal) / float64(maxVal-minVal)
 	filled := clamp(int(ratio*float64(width)), 0, width)
-	return style.Render(strings.Repeat("█", filled) + strings.Repeat("░", width-filled))
+
+	runes := make([]rune, width)
+	for index := 0; index < width; index++ {
+		if index < filled {
+			runes[index] = '█'
+		} else {
+			runes[index] = '░'
+		}
+	}
+
+	if neutral >= minVal && neutral <= maxVal {
+		neutralRatio := float64(neutral-minVal) / float64(maxVal-minVal)
+		neutralPos := clamp(int(neutralRatio*float64(width)), 0, width-1)
+		runes[neutralPos] = '│'
+	}
+
+	return style.Render(string(runes))
 }
 
-func (m model) View() string {
-	var b strings.Builder
-	b.WriteString(styleTitle.Render("transnblur — Transparency & Blur"))
-	b.WriteString("\n\n")
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
 
-	rows := m.visibleRows()
+func (teaState model) View() string {
+	var builder strings.Builder
+	builder.WriteString(styleTitle.Render("transnblur — Transparency & Blur"))
+	builder.WriteString("\n\n")
+
+	rows := teaState.visibleRows()
 	for i, ref := range rows {
-		g := m.groups[ref.groupIdx]
+		settingsGroup := teaState.groups[ref.groupIdx]
 		if ref.childIdx == -1 && i > 0 {
-			b.WriteString("\n")
+			builder.WriteString("\n")
 		}
 
 		prefix := "  "
-		if i == m.cursor {
+		if i == teaState.cursor {
 			prefix = styleSelected.Render("❯ ")
 		}
 
 		var line string
-		if ref.childIdx == -1 {
-			tri := "▸"
-			if g.expanded {
-				tri = "▾"
+		if settingsGroup.standalone {
+			childSetting := settingsGroup.children[0]
+			scale := float64(childSetting.val) / 100.0
+			line = fmt.Sprintf("      %s %s %3d%s (%.2fx, │=1x)",
+				styleGroup.Render(fmt.Sprintf("%-16s", settingsGroup.label)),
+				renderBar(childSetting.val, childSetting.min, childSetting.max, 20, childSetting.neutral, styleBarFill),
+				childSetting.val, childSetting.unit, scale)
+		} else if ref.childIdx == -1 {
+			triangle := "▸"
+			if settingsGroup.expanded {
+				triangle = "▾"
 			}
-			chk := "[ ]"
+			checkbox := "[ ]"
 			barStyle := styleBarDim
-			if g.enabled {
-				chk = "[x]"
-				barStyle = styleBarFill
+			if settingsGroup.enabled {
+				checkbox = "[x]"
+				if !settingsGroup.independent {
+					barStyle = styleBarFill
+				}
 			}
+			labelStyle := styleGroup
 			badge := styleDim.Render("[linked]")
-			if g.independent {
+			if settingsGroup.independent {
+				labelStyle = styleDim
 				badge = styleBadgeInd.Render("[independent]")
 			}
 			line = fmt.Sprintf("%s %s %s %s %3d%%  %s",
-				tri, chk, styleGroup.Render(fmt.Sprintf("%-16s", g.label)),
-				renderBar(g.level, 0, 100, 16, barStyle), g.level, badge)
+				triangle, checkbox, labelStyle.Render(fmt.Sprintf("%-16s", settingsGroup.label)),
+				renderBar(settingsGroup.level, 0, 100, 20, -1, barStyle), settingsGroup.level, badge)
 		} else {
-			ch := g.children[ref.childIdx]
-			conn := "├─"
-			if ref.childIdx == len(g.children)-1 {
-				conn = "└─"
+			childSetting := settingsGroup.children[ref.childIdx]
+			treeConnector := "├─"
+			if ref.childIdx == len(settingsGroup.children)-1 {
+				treeConnector = "└─"
 			}
 			barStyle := styleBarDim
-			if g.independent {
+			if settingsGroup.independent {
 				barStyle = styleBarChild
 			}
-			text := fmt.Sprintf("   %s %-22s %s %3d%s", conn, ch.label, renderBar(ch.val, ch.min, ch.max, 16, barStyle), ch.val, ch.unit)
-			if g.independent {
+			text := fmt.Sprintf("   %s %-22s %s %3d%s", treeConnector, childSetting.label, renderBar(childSetting.val, childSetting.min, childSetting.max, 20, -1, barStyle), childSetting.val, childSetting.unit)
+			if settingsGroup.independent {
 				line = styleChildLive.Render(text)
 			} else {
 				line = styleDim.Render(text)
 			}
 		}
-		b.WriteString(prefix + line + "\n")
+		builder.WriteString(prefix + line + "\n")
 	}
 
-	b.WriteString("\n")
-	if m.confirmExit {
-		b.WriteString(stylePrompt.Render("Unsaved changes — [s] Save & quit   [r] Revert & quit   [c] Cancel"))
-		b.WriteString("\n")
-		return b.String()
+	builder.WriteString("\n")
+	if teaState.confirmExit {
+		builder.WriteString(stylePrompt.Render("Unsaved changes — [s] Save & quit   [r] Revert & quit   [c] Cancel"))
+		builder.WriteString("\n")
+		return builder.String()
 	}
 
-	if m.cursor < len(rows) {
-		cur := rows[m.cursor]
-		if cur.childIdx == -1 {
-			b.WriteString(styleInfo.Render("ℹ " + m.groups[cur.groupIdx].kcmSummary))
-		} else if spec, ok := trblcore.Registry[m.groups[cur.groupIdx].children[cur.childIdx].id]; ok && spec.KCMPath != "" {
-			b.WriteString(styleInfo.Render("ℹ " + spec.KCMPath))
+	if teaState.cursor < len(rows) {
+		currentRow := rows[teaState.cursor]
+		if currentRow.childIdx == -1 {
+			builder.WriteString(styleInfo.Render("ℹ️ " + teaState.groups[currentRow.groupIdx].kcmSummary))
+		} else if spec, ok := trblcore.Registry[teaState.groups[currentRow.groupIdx].children[currentRow.childIdx].id]; ok && spec.KCMPath != "" {
+			builder.WriteString(styleInfo.Render("ℹ️ " + spec.KCMPath))
 		}
-		b.WriteString("\n")
+		builder.WriteString("\n")
 	}
 
-	if m.errMsg != "" {
-		b.WriteString(styleErr.Render("error: " + m.errMsg))
-		b.WriteString("\n")
-	} else if m.status != "" {
-		b.WriteString(styleDim.Render(m.status))
-		b.WriteString("\n")
+	if teaState.errMsg != "" {
+		builder.WriteString(styleErr.Render("error: " + teaState.errMsg))
+		builder.WriteString("\n")
+	} else if teaState.status != "" {
+		builder.WriteString(styleDim.Render(teaState.status))
+		builder.WriteString("\n")
 	}
 
-	b.WriteString("\n" + styleDim.Render("↑/↓ move  ←/→ adjust  enter expand  e toggle effect  u independent  r revert  d defaults  q quit"))
-	b.WriteString("\n")
-	return b.String()
+	builder.WriteString("\n" + styleDim.Render("↑/↓ move  ←/→ adjust  ctrl+←/→ fine(1)  shift+←/→ jump  ctrl+shift+←/→ snap"))
+	builder.WriteString("\n")
+	builder.WriteString("\n" + styleDim.Render(fmt.Sprintf("%s expand  %s toggle effect  %s independent  %s revert  %s defaults  %s quit", defaultKeys.expandLinked, defaultKeys.toggleEffect, defaultKeys.independent, defaultKeys.revert, defaultKeys.defaults, defaultKeys.quit)))
+	builder.WriteString("\n")
+	return builder.String()
 }
 
 func main() {
-	kw, err := trblcore.NewKWinClient()
+	kwinClient, err := trblcore.NewKWinClient()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-	defer kw.Close()
+	defer kwinClient.Close()
 
-	p := tea.NewProgram(initialModel(kw), tea.WithAltScreen())
+	p := tea.NewProgram(initialModel(kwinClient), tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
