@@ -79,6 +79,16 @@ var Registry = map[string]SettingSpec{
 		KCMPath:      "Window Management → Desktop Effects → Translucency",
 		Note:         "0 to 100",
 	},
+	"translucency.torn_off": {
+		ID:           "translucency.torn_off",
+		File:         "kwinrc",
+		Group:        "Effect-translucency",
+		Key:          "TornOffMenus",
+		Default:      "100",
+		ReloadEffect: "translucency",
+		KCMPath:      "Window Management → Desktop Effects → Translucency",
+		Note:         "0 to 100",
+	},
 	"breeze.menu_opacity": {
 		ID:           "breeze.menu_opacity",
 		File:         "breezerc",
@@ -93,8 +103,8 @@ var Registry = map[string]SettingSpec{
 
 func ListSettings() []SettingSpec {
 	out := make([]SettingSpec, 0, len(Registry))
-	for _, s := range Registry {
-		out = append(out, s)
+	for _, setting := range Registry {
+		out = append(out, setting)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
@@ -105,11 +115,11 @@ func GetSetting(id string) (SettingSpec, string, bool, error) {
 	if !ok {
 		return SettingSpec{}, "", false, fmt.Errorf("unknown setting %q", id)
 	}
-	p, err := configPath(spec.File)
+	configFilePath, err := configPath(spec.File)
 	if err != nil {
 		return spec, "", false, err
 	}
-	val, found, err := ReadKConfigKey(p, spec.Group, spec.Key)
+	val, found, err := ReadKConfigKey(configFilePath, spec.Group, spec.Key)
 	if err != nil {
 		return spec, "", false, err
 	}
@@ -119,30 +129,30 @@ func GetSetting(id string) (SettingSpec, string, bool, error) {
 	return spec, val, true, nil
 }
 
-func SetSetting(kw *KWinClient, id, value string) error {
+func SetSetting(kwinClient *KWinClient, id, value string) error {
 	spec, ok := Registry[id]
 	if !ok {
 		return fmt.Errorf("unknown setting %q", id)
 	}
-	p, err := configPath(spec.File)
+	configFilePath, err := configPath(spec.File)
 	if err != nil {
 		return err
 	}
-	if err := WriteKConfigKey(p, spec.Group, spec.Key, value); err != nil {
+	if err := WriteKConfigKey(configFilePath, spec.Group, spec.Key, value); err != nil {
 		return err
 	}
 	if spec.ReloadEffect != "" {
-		if err := kw.ReconfigureEffect(spec.ReloadEffect); err != nil {
+		if err := kwinClient.ReconfigureEffect(spec.ReloadEffect); err != nil {
 			return fmt.Errorf("wrote %s but reload effect %q failed: %w", spec.File, spec.ReloadEffect, err)
 		}
 	}
 	if spec.ReloadKWin {
-		if err := kw.ReconfigureKWin(); err != nil {
+		if err := kwinClient.ReconfigureKWin(); err != nil {
 			return fmt.Errorf("wrote %s but KWin reconfigure failed: %w", spec.File, err)
 		}
 	}
 	if spec.NotifyBreeze {
-		if err := kw.NotifyBreezeReparse(); err != nil {
+		if err := kwinClient.NotifyBreezeReparse(); err != nil {
 			return fmt.Errorf("wrote %s but Breeze reparse signal failed: %w", spec.File, err)
 		}
 	}

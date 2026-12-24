@@ -99,7 +99,7 @@ func readIntSetting(id string, fallback int) int {
 func initialModel(kwinClient *trblcore.KWinClient) model {
 	groups := []group{
 		{
-			label:      "Blur Intensity",
+			label:      "  KDE - Apps & Plasma - Menu Blur",
 			effectName: "blur",
 			kcmSummary: "Linked group: Window Management → Desktop Effects → Blur (strength + inverse noise)",
 			// Blur Intensity children:
@@ -121,7 +121,7 @@ func initialModel(kwinClient *trblcore.KWinClient) model {
 			},
 		},
 		{
-			label:      "Blur Saturation",
+			label:      "  KDE - Apps & Plasma - Menu Saturation",
 			standalone: true,
 			kcmSummary: "Window Management → Desktop Effects → Blur (0–500% multiplier; 100% = neutral, 150% = KDE's default)",
 			// Blur Saturation children:
@@ -130,25 +130,31 @@ func initialModel(kwinClient *trblcore.KWinClient) model {
 			},
 		},
 		{
-			label:      "Menu Opacity",
-			effectName: "translucency",
-			kcmSummary: "Linked group: Desktop Effects → Translucency  +  Colours & Themes → Application Style → Breeze",
-			// Menu Opacity children:
+			label:      "  KDE - Apps only     - Menu Opacity",
+			standalone: true,
+			kcmSummary: "Colours & Themes → Application Style → Breeze (theme-level opacity; supports blur)",
 			children: []settingItem{
 				{id: "breeze.menu_opacity", label: "breeze.menu_opacity", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("breeze.menu_opacity", 45)},
-				{id: "translucency.menus", label: "translucency.menus", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.menus", 70)},
-				{id: "translucency.dropdowns", label: "translucency.dropdowns", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.dropdowns", 80)},
-				{id: "translucency.popups", label: "translucency.popups", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.popups", 80)},
+			},
+		},
+		{
+			label:      "Other - Apps (some)   - Menu Opacity",
+			effectName: "translucency",
+			kcmSummary: "Window Management → Desktop Effects → Translucency (compositor-level; no blur, keep high)",
+			children: []settingItem{
+				{id: "translucency.menus", label: "translucency.menus", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.menus", 95)},
+				{id: "translucency.dropdowns", label: "translucency.dropdowns", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.dropdowns", 95)},
+				{id: "translucency.popups", label: "translucency.popups", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.popups", 95)},
+				{id: "translucency.torn_off", label: "translucency.torn_off", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.torn_off", 95)},
 			},
 			applyLinked: func(kwinClient *trblcore.KWinClient, level int, children []settingItem) error {
-				t, err := trblcore.SetLinkedMenuOpacity(kwinClient, level)
-				if err != nil {
-					return err
+				rawValue := strconv.Itoa(level)
+				for childIndex := range children {
+					if err := trblcore.SetSetting(kwinClient, children[childIndex].id, rawValue); err != nil {
+						return err
+					}
+					children[childIndex].val = level
 				}
-				children[0].val = t.BreezeOpacity
-				children[1].val = t.Menus
-				children[2].val = t.Dropdowns
-				children[3].val = t.Popups
 				return nil
 			},
 			syncLevel: func(children []settingItem) int {
@@ -500,11 +506,18 @@ func (teaState model) View() string {
 		var line string
 		if settingsGroup.standalone {
 			childSetting := settingsGroup.children[0]
-			scale := float64(childSetting.val) / 100.0
-			line = fmt.Sprintf("      %s %s %3d%s (%.2fx, │=1x)",
-				styleGroup.Render(fmt.Sprintf("%-16s", settingsGroup.label)),
-				renderBar(childSetting.val, childSetting.min, childSetting.max, 20, childSetting.neutral, styleBarFill),
-				childSetting.val, childSetting.unit, scale)
+			if childSetting.neutral >= 0 {
+				scale := float64(childSetting.val) / 100.0
+				line = fmt.Sprintf("      %s %s %3d%s (%.2fx, │=1x)",
+						   styleGroup.Render(fmt.Sprintf("%-40s", settingsGroup.label)),
+						   renderBar(childSetting.val, childSetting.min, childSetting.max, 20, childSetting.neutral, styleBarFill),
+						   childSetting.val, childSetting.unit, scale)
+			} else {
+				line = fmt.Sprintf("      %s %s %3d%s",
+						   styleGroup.Render(fmt.Sprintf("%-40s", settingsGroup.label)),
+						   renderBar(childSetting.val, childSetting.min, childSetting.max, 20, -1, styleBarFill),
+						   childSetting.val, childSetting.unit)
+			}
 		} else if ref.childIdx == -1 {
 			triangle := "▸"
 			if settingsGroup.expanded {
@@ -525,7 +538,7 @@ func (teaState model) View() string {
 				badge = styleBadgeInd.Render("[independent]")
 			}
 			line = fmt.Sprintf("%s %s %s %s %3d%%  %s",
-				triangle, checkbox, labelStyle.Render(fmt.Sprintf("%-16s", settingsGroup.label)),
+				triangle, checkbox, labelStyle.Render(fmt.Sprintf("%-40s", settingsGroup.label)),
 				renderBar(settingsGroup.level, 0, 100, 20, -1, barStyle), settingsGroup.level, badge)
 		} else {
 			childSetting := settingsGroup.children[ref.childIdx]
@@ -537,7 +550,7 @@ func (teaState model) View() string {
 			if settingsGroup.independent {
 				barStyle = styleBarChild
 			}
-			text := fmt.Sprintf("   %s %-22s %s %3d%s", treeConnector, childSetting.label, renderBar(childSetting.val, childSetting.min, childSetting.max, 20, -1, barStyle), childSetting.val, childSetting.unit)
+			text := fmt.Sprintf("   %s %-40s %s %3d%s", treeConnector, childSetting.label, renderBar(childSetting.val, childSetting.min, childSetting.max, 20, -1, barStyle), childSetting.val, childSetting.unit)
 			if settingsGroup.independent {
 				line = styleChildLive.Render(text)
 			} else {

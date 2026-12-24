@@ -1,9 +1,7 @@
 package trblcore
 
 import (
-	"bufio"
 	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -16,10 +14,10 @@ const (
 )
 
 type Capability struct {
-	ID       string
-	Kind     string // "kwin-effect" or "style-engine"
-	State    CapState
-	Note     string
+	ID        string
+	Kind      string // "kwin-effect" or "style-engine"
+	State     CapState
+	Note      string
 	Forceable bool
 }
 
@@ -76,29 +74,15 @@ func Probe(kwin *KWinClient) (*ProbeReport, error) {
 }
 
 func readWidgetStyle() string {
-	home, err := os.UserHomeDir()
+	kdeglobalsPath, err := configPath("kdeglobals")
 	if err != nil {
 		return "unknown"
 	}
-	f, err := os.Open(filepath.Join(home, ".config", "kdeglobals"))
-	if err != nil {
+	widgetStyle, found, err := ReadKConfigKey(kdeglobalsPath, "KDE", "widgetStyle")
+	if err != nil || !found || widgetStyle == "" {
 		return "default"
 	}
-	defer f.Close()
-
-	inKDE := false
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "[") {
-			inKDE = line == "[KDE]"
-			continue
-		}
-		if inKDE && strings.HasPrefix(line, "widgetStyle=") {
-			return strings.TrimPrefix(line, "widgetStyle=")
-		}
-	}
-	return "default"
+	return widgetStyle
 }
 
 func checkUnionInstalled() bool {

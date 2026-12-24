@@ -127,16 +127,28 @@ func (c *KWinClient) IsEffectLoaded(name string) (bool, error) {
 
 // SetEffectEnabled loads/unloads a KWin effect immediately over D-Bus.
 // When persist is true, it also writes [Plugins] <name>Enabled=true|false to kwinrc.
-func SetEffectEnabled(kw *KWinClient, name string, enabled bool, persist bool) error {
+func SetEffectEnabled(kwinClient *KWinClient, name string, enabled bool, persist bool) error {
 	if enabled {
-		if loaded, err := kw.IsEffectLoaded(name); err == nil && !loaded {
-			if _, err := kw.LoadEffect(name); err != nil {
+		loaded, err := kwinClient.IsEffectLoaded(name)
+		if err != nil {
+			return fmt.Errorf("isEffectLoaded %q: %w", name, err)
+		}
+		if !loaded {
+			ok, err := kwinClient.LoadEffect(name)
+			if err != nil {
 				return fmt.Errorf("loadEffect %q: %w", name, err)
+			}
+			if !ok {
+				return fmt.Errorf("kwin refused to load effect %q (check journalctl --user for JS/metadata errors)", name)
 			}
 		}
 	} else {
-		if loaded, err := kw.IsEffectLoaded(name); err == nil && loaded {
-			if err := kw.UnloadEffect(name); err != nil {
+		loaded, err := kwinClient.IsEffectLoaded(name)
+		if err != nil {
+			return fmt.Errorf("isEffectLoaded %q: %w", name, err)
+		}
+		if loaded {
+			if err := kwinClient.UnloadEffect(name); err != nil {
 				return fmt.Errorf("unloadEffect %q: %w", name, err)
 			}
 		}
@@ -146,13 +158,13 @@ func SetEffectEnabled(kw *KWinClient, name string, enabled bool, persist bool) e
 		return nil
 	}
 
-	kwinPath, err := configPath("kwinrc")
+	kwinrcPath, err := configPath("kwinrc")
 	if err != nil {
 		return err
 	}
-	val := "false"
+	enabledValue := "false"
 	if enabled {
-		val = "true"
+		enabledValue = "true"
 	}
-	return WriteKConfigKey(kwinPath, "Plugins", name+"Enabled", val)
+	return WriteKConfigKey(kwinrcPath, "Plugins", name+"Enabled", enabledValue)
 }
