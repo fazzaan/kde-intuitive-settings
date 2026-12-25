@@ -142,10 +142,10 @@ func initialModel(kwinClient *trblcore.KWinClient) model {
 			effectName: "translucency",
 			kcmSummary: "Window Management → Desktop Effects → Translucency (compositor-level; no blur, keep high)",
 			children: []settingItem{
-				{id: "translucency.menus", label: "translucency.menus", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.menus", 95)},
-				{id: "translucency.dropdowns", label: "translucency.dropdowns", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.dropdowns", 95)},
-				{id: "translucency.popups", label: "translucency.popups", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.popups", 95)},
-				{id: "translucency.torn_off", label: "translucency.torn_off", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.torn_off", 95)},
+				{id: "translucency.menus", label: "opacity.menus", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.menus", 95)},
+				{id: "translucency.dropdowns", label: "opacity.dropdowns", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.dropdowns", 95)},
+				{id: "translucency.popups", label: "opacity.popups", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.popups", 95)},
+				{id: "translucency.torn_off", label: "opacity.torn_off", min: 0, max: 100, step: 2, bigStep: 10, neutral: -1, unit: "%", val: readIntSetting("translucency.torn_off", 95)},
 			},
 			applyLinked: func(kwinClient *trblcore.KWinClient, level int, children []settingItem) error {
 				rawValue := strconv.Itoa(level)

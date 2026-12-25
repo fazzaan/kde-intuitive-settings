@@ -104,7 +104,19 @@ func main() {
 			fmt.Fprintf(os.Stderr, "unknown linked group %q (use: blur | opacity_menu)\n", os.Args[2])
 			os.Exit(2)
 		}
+	case "patch-install":
+		if err := trblcore.InstallTranslucencyPatch(kw); err != nil {
+			fmt.Fprintf(os.Stderr, "patch-install failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("installed translucency patch under ~/.local/share/kwin/effects/translucency/")
 
+	case "patch-remove":
+		if err := trblcore.RemoveTranslucencyPatch(kw); err != nil {
+			fmt.Fprintf(os.Stderr, "patch-remove failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("removed translucency patch (falling back to upstream)")
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s (use: probe | get | set | linked | introspect)\n", cmd)
 		os.Exit(2)

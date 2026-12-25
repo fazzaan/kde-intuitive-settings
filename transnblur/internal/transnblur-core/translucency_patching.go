@@ -12,6 +12,8 @@ const (
 	userTranslucencyDir  = ".local/share/kwin/effects/translucency/contents/code"
 	userTranslucencyMeta = ".local/share/kwin/effects/translucency/metadata.json"
 	systemMeta           = "/usr/share/kwin/effects/translucency/metadata.json"
+	systemTranslucencyXML = "/usr/share/kwin/effects/translucency/contents/config/main.xml"
+	userTranslucencyXMLDir = ".local/share/kwin/effects/translucency/contents/config"
 )
 
 var settingsAnchorRe = regexp.MustCompile(`(?m)(?:var|let|const)\s+translucencyEffect\s*=\s*\{[^}]*?^[ \t]*settings\s*:\s*\{`)
@@ -24,10 +26,16 @@ var loadConfigAnchorRe = regexp.MustCompile(
 	`(?m)^[ \t]*translucencyEffect\.updateAnimation\(\)\s*;`,
 )
 
+var kcfgGroupCloseRe = regexp.MustCompile(`(?m)^[ \t]*</group>`)
+
 // InstallTranslucencyPatch reads upstream's translucency main.js, injects
 // ExcludeClasses support into loadConfig and shouldManage, writes the user
 // override under ~/.local/share/kwin/effects/translucency/, and reloads it.
 func InstallTranslucencyPatch(kwinClient *KWinClient) error {
+	// 1. Ensure excludeClasses exists in settings; insert it at the top if not.
+	// 2. Prepend an exclusion guard inside shouldManage, preserving upstream's logic.
+	// 3. Read ExcludeClasses from [Effect-translucency] in kwinrc inside loadConfig.
+	// 4. Register ExcludeClasses in contents/config/main.xml so effect.readConfig can see it.
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -91,6 +99,28 @@ func InstallTranslucencyPatch(kwinClient *KWinClient) error {
 		}
 	}
 	if err := os.WriteFile(filepath.Join(codeDir, "main.js"), []byte(src), 0o644); err != nil {
+		return err
+	}
+
+	// 4. Register ExcludeClasses in contents/config/main.xml so effect.readConfig can see it.
+	xmlRaw, err := os.ReadFile(systemTranslucencyXML)
+	if err != nil {
+		return fmt.Errorf("read upstream translucency main.xml: %w", err)
+	}
+	xmlContent := string(xmlRaw)
+	xmlMatches := kcfgGroupCloseRe.FindAllStringIndex(xmlContent, -1)
+	if len(xmlMatches) != 1 {
+		return fmt.Errorf("expected 1 </group> anchor in upstream main.xml, found %d", len(xmlMatches))
+	}
+	excludeEntry := "        <entry name=\"ExcludeClasses\" type=\"String\">\n            <default></default>\n        </entry>\n"
+	insertXMLAt := xmlMatches[0][0]
+	xmlContent = xmlContent[:insertXMLAt] + excludeEntry + xmlContent[insertXMLAt:]
+
+	configDir := filepath.Join(home, userTranslucencyXMLDir)
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "main.xml"), []byte(xmlContent), 0o644); err != nil {
 		return err
 	}
 
